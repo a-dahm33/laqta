@@ -22,10 +22,17 @@ namespace Laqta
         static void Main(string[] args)
         {
             bool trayOnly = args.Any(a => a.Equals("--tray", StringComparison.OrdinalIgnoreCase));
+            bool updated = args.Any(a => a.Equals("--updated", StringComparison.OrdinalIgnoreCase));
 
             bool createdNew;
             using (var mutex = new Mutex(true, "Laqta_SingleInstance_Mutex", out createdNew))
             {
+                if (!createdNew && updated)
+                {
+                    // بعد التحديث: ننتظر النسخة القديمة تقفل بدل ما نطلع
+                    try { createdNew = mutex.WaitOne(15000); }
+                    catch (AbandonedMutexException) { createdNew = true; }
+                }
                 if (!createdNew)
                 {
                     // البرنامج شغال: نطلب من النسخة الشغالة تفتح نافذتها
@@ -39,7 +46,7 @@ namespace Laqta
 
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
-                Application.Run(new LaqtaApp(trayOnly));
+                Application.Run(new LaqtaApp(trayOnly, updated));
                 GC.KeepAlive(mutex);
             }
         }
@@ -56,9 +63,15 @@ namespace Laqta
         bool busy;
         string lastFile;
 
-        public LaqtaApp(bool trayOnly)
+        readonly System.Windows.Forms.Timer updateTimer = new System.Windows.Forms.Timer();
+        public UpdateInfo PendingUpdate;
+        public bool Updating;
+        public event EventHandler UpdateStateChanged;
+
+        public LaqtaApp(bool trayOnly, bool updated)
         {
             Settings = Settings.Load();
+            Updater.CleanupOld();
 
             hotkey = new HotkeyWindow();
             hotkey.Pressed += delegate(int id) { StartCapture(id == HotkeyWindow.Text); };
@@ -73,6 +86,7 @@ namespace Laqta
             menu.Items.Add("تصوير الآن", null, delegate { CaptureDelayed(); });
             menu.Items.Add("نسخ نص من الشاشة", null, delegate { CaptureDelayed(true); });
             menu.Items.Add("فتح مجلد الصور", null, delegate { OpenFolder(); });
+            menu.Items.Add("التحقق من التحديثات", null, delegate { CheckForUpdates(true); });
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add("خروج", null, delegate { ExitApp(); });
 
@@ -83,6 +97,7 @@ namespace Laqta
             tray.DoubleClick += delegate { ShowMain(); };
             tray.BalloonTipClicked += delegate
             {
+                if (PendingUpdate != null && !Updating) { ShowMain(); return; }
                 if (lastFile != null && File.Exists(lastFile))
                     Process.Start("explorer.exe", "/select,\"" + lastFile + "\"");
             };
@@ -100,7 +115,19 @@ namespace Laqta
                 AutoStart.Set(true); // تحديث المسار لو انتقل البرنامج لمكان ثاني
             }
 
-            if (!trayOnly) ShowMain();
+            // نتأكد من التحديثات بعد التشغيل بشوي، وبعدها كل 6 ساعات
+            updateTimer.Interval = 15000;
+            updateTimer.Tick += delegate
+            {
+                updateTimer.Interval = 6 * 60 * 60 * 1000;
+                CheckForUpdates(false);
+            };
+            updateTimer.Start();
+
+            if (updated)
+                tray.ShowBalloonTip(4000, "تم التحديث", "لقطة صار على النسخة " + AppInfo.Version, ToolTipIcon.Info);
+
+            if (!trayOnly && !updated) ShowMain();
             else if (!ok)
             {
                 tray.ShowBalloonTip(6000, "الاختصار مستخدم",
@@ -161,7 +188,7 @@ namespace Laqta
 
         void UpdateTrayText()
         {
-            string t = "لقطة - " + HotkeyText + " | النص: " + TextHotkeyText;
+            string t = "لقطة " + AppInfo.Version + " - " + HotkeyText + " | النص: " + TextHotkeyText;
             tray.Text = t.Length > 63 ? t.Substring(0, 63) : t;
         }
 
@@ -284,6 +311,57 @@ namespace Laqta
             }
         }
 
+        // ---------- التحديثات ----------
+        public void CheckForUpdates(bool manual)
+        {
+            if (Updating) return;
+            Updater.CheckAsync(delegate(UpdateInfo info, Exception error)
+            {
+                if (error != null)
+                {
+                    Log.Write("update check failed: " + error.Message);
+                    if (manual) tray.ShowBalloonTip(4000, "ما قدرت أتحقق", "تأكد من الإنترنت وجرّب مرة ثانية.", ToolTipIcon.Warning);
+                    return;
+                }
+                bool isNew = info != null && (PendingUpdate == null || PendingUpdate.Version != info.Version);
+                PendingUpdate = info;
+                if (UpdateStateChanged != null) UpdateStateChanged(this, EventArgs.Empty);
+                if (info == null)
+                {
+                    if (manual) tray.ShowBalloonTip(3000, "عندك آخر نسخة", "لقطة " + AppInfo.Version + " هي أحدث نسخة.", ToolTipIcon.Info);
+                }
+                else if (isNew || manual)
+                {
+                    tray.ShowBalloonTip(6000, "تحديث جديد متوفر",
+                        "النسخة " + info.Version + " جاهزة. اضغط هنا وبعدها زر التحديث.", ToolTipIcon.Info);
+                }
+            });
+        }
+
+        public void InstallUpdate()
+        {
+            if (PendingUpdate == null || Updating) return;
+            Updating = true;
+            if (UpdateStateChanged != null) UpdateStateChanged(this, EventArgs.Empty);
+            Updater.InstallAsync(PendingUpdate, delegate(string error)
+            {
+                if (error == null)
+                {
+                    try { Updater.SwapAndRestart(); ExitApp(); return; }
+                    catch (Exception ex) { error = ex.Message; Log.Write("update swap error: " + ex); }
+                }
+                Updating = false;
+                if (UpdateStateChanged != null) UpdateStateChanged(this, EventArgs.Empty);
+                tray.ShowBalloonTip(6000, "ما تم التحديث",
+                    error + Environment.NewLine + "تقدر تحمّله يدوي من صفحة GitHub.", ToolTipIcon.Warning);
+            });
+        }
+
+        public void OpenReleasesPage()
+        {
+            try { Process.Start(AppInfo.ReleasesPage); } catch { }
+        }
+
         // ---------- نسخ النص ----------
         void CopyText(Bitmap bmp)
         {
@@ -345,6 +423,7 @@ namespace Laqta
         public void ExitApp()
         {
             if (form != null && !form.IsDisposed) { form.AllowClose = true; form.Close(); }
+            updateTimer.Stop();
             hotkey.UnregisterAll();
             hotkey.DestroyHandle();
             tray.Visible = false;

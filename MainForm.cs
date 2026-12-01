@@ -27,6 +27,7 @@ namespace Laqta
         Widget hovered, pressed;
 
         StatusPill status;
+        UpdatePill updatePill;
         HotkeyHero hero, textHero;
         PathChip pathChip;
         Segmented format;
@@ -80,6 +81,13 @@ namespace Laqta
             status = new StatusPill();
             status.Bounds = new RectangleF(leftX, 36, 300, 30);
             widgets.Add(status);
+
+            updatePill = new UpdatePill();
+            updatePill.Bounds = new RectangleF(leftX + 214, 36, 196, 30);
+            updatePill.Visible = false;
+            updatePill.Pressed = delegate { app.InstallUpdate(); };
+            widgets.Add(updatePill);
+            app.UpdateStateChanged += OnUpdateState;
 
             // ----- العمود الأيمن -----
             hero = new HotkeyHero();
@@ -211,6 +219,8 @@ namespace Laqta
 
             PaintBackdrop(g);
             PaintHeader(g);
+            Theme.Draw(g, "الإصدار " + AppInfo.Version, Theme.F(11), Theme.Faint,
+                new RectangleF(W - 24 - 200, H - 22, 200, 16), StringAlignment.Near);
             foreach (Widget w in widgets) if (w.Visible) w.Paint(g);
             PaintToast(g);
         }
@@ -470,6 +480,7 @@ namespace Laqta
             UpdateHotkeyUI();
             RefreshRecent();
             RefreshTexts();
+            OnUpdateState(this, EventArgs.Empty);
         }
 
         bool SetSaveCopy(bool save, bool copy)
@@ -511,6 +522,17 @@ namespace Laqta
                 RefreshRecent();
                 Toast("تم تغيير مكان الحفظ");
             }
+        }
+
+        // ---------------- التحديث ----------------
+
+        void OnUpdateState(object sender, EventArgs e)
+        {
+            if (IsDisposed) return;
+            updatePill.Visible = app.PendingUpdate != null;
+            updatePill.NewVersion = app.PendingUpdate != null ? app.PendingUpdate.Version : null;
+            updatePill.Busy = app.Updating;
+            StartAnim();
         }
 
         // ---------------- النصوص المنسوخة ----------------
@@ -782,6 +804,7 @@ namespace Laqta
         {
             if (disposing)
             {
+                app.UpdateStateChanged -= OnUpdateState;
                 animTimer.Dispose();
                 foreach (Bitmap b in thumbCache.Values) b.Dispose();
                 thumbCache.Clear();
