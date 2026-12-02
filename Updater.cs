@@ -16,7 +16,7 @@ namespace Laqta
 {
     static class AppInfo
     {
-        public const string Version = "1.1.0";
+        public const string Version = "1.1.1";
         public const string Repo = "a-dahm33/laqta";
         public static string ReleasesPage { get { return "https://github.com/" + Repo + "/releases/latest"; } }
     }
